@@ -100,4 +100,8 @@ together. The Kaggle images are collected from web image searches, so the result
 measures this dataset's held-out performance and should not be treated as a guarantee
 of real-world printer-camera accuracy. After each completed trial, the evaluator
 updates `training_loss_by_trial.png` with one loss curve per trial and
-`test_accuracy_by_trial.png` with the final held-out accuracy for each trial.
+`test_accuracy_by_trial.png` with the final held-out accuracy for each trial. It
+also writes `accuracy_summary.md` and `accuracy_summary.csv`, reporting mean accuracy
+and sample standard deviation across completed trials. Training and validation
+accuracy are measured on their respective splits using the selected checkpoint and
+deterministic evaluation transforms.

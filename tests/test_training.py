@@ -10,6 +10,7 @@ from evaluate_accuracy import (
     generate_trial_seeds,
     is_defected_folder,
     stratified_split,
+    write_accuracy_summary,
     write_trial_graphs,
 )
 from model import BinaryClassifier, SimCLRModel
@@ -114,6 +115,36 @@ class TrainingTests(unittest.TestCase):
                 graph_path = output_dir / graph_name
                 self.assertTrue(graph_path.is_file())
                 self.assertGreater(graph_path.stat().st_size, 0)
+
+    def test_accuracy_summary_contains_means_and_sample_standard_deviations(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            for trial, train, validation, test in (
+                ("trial_001", 0.8, 0.6, 0.7),
+                ("trial_002", 0.6, 0.8, 0.9),
+            ):
+                trial_dir = output_dir / trial
+                trial_dir.mkdir()
+                (trial_dir / "accuracy_report.json").write_text(
+                    json.dumps(
+                        {
+                            "train_accuracy": train,
+                            "validation_accuracy": validation,
+                            "test_accuracy": test,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            write_accuracy_summary(output_dir)
+
+            summary = (output_dir / "accuracy_summary.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("| Training accuracy | 70.00% | 14.14 percentage points | 2 |", summary)
+            self.assertIn("| Validation accuracy | 70.00% | 14.14 percentage points | 2 |", summary)
+            self.assertIn("| Testing accuracy | 80.00% | 14.14 percentage points | 2 |", summary)
+            self.assertTrue((output_dir / "accuracy_summary.csv").is_file())
 
     def test_binary_classifier_outputs_two_logits(self) -> None:
         model = BinaryClassifier()

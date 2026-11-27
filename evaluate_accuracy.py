@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import random
+import statistics
 import time
 from collections import Counter
 from pathlib import Path
@@ -212,6 +213,20 @@ def run_epoch(
     return average_loss, float(accuracy), float(balanced_accuracy)
 
 
+def evaluate_split_accuracy(
+    model: BinaryClassifier,
+    samples: Sequence[tuple[Path, int]],
+    batch_size: int,
+    seed: int,
+    device: torch.device,
+) -> float:
+    loader = make_loader(samples, batch_size, False, seed)
+    _, accuracy, _ = run_epoch(
+        model, loader, device, nn.CrossEntropyLoss()
+    )
+    return accuracy
+
+
 def write_predictions(
     model: BinaryClassifier,
     loader: DataLoader,
@@ -247,6 +262,97 @@ def write_predictions(
                     )
                 )
     return true_labels, predicted_labels
+
+
+def populate_missing_trial_accuracies(
+    output_dir: Path, dataset_root: Path, batch_size: int
+) -> None:
+    report_paths = sorted(output_dir.glob("trial_*/accuracy_report.json"))
+    incomplete_reports = []
+    for report_path in report_paths:
+        with report_path.open(encoding="utf-8") as file:
+            report = json.load(file)
+        if "train_accuracy" not in report or "validation_accuracy" not in report:
+            incomplete_reports.append((report_path, report))
+
+    if not incomplete_reports:
+        return
+
+    samples = collect_labeled_images(dataset_root)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    for report_path, report in incomplete_reports:
+        train_samples, validation_samples, _ = stratified_split(
+            samples, int(report["seed"])
+        )
+        checkpoint_path = report_path.parent / "binary_classifier.pt"
+        checkpoint = torch.load(
+            checkpoint_path, map_location=device, weights_only=True
+        )
+        model = BinaryClassifier().to(device)
+        model.load_state_dict(checkpoint["model_state"])
+        report["train_accuracy"] = evaluate_split_accuracy(
+            model, train_samples, batch_size, int(report["seed"]) + 3, device
+        )
+        report["validation_accuracy"] = evaluate_split_accuracy(
+            model, validation_samples, batch_size, int(report["seed"]) + 1, device
+        )
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def write_accuracy_summary(output_dir: Path) -> None:
+    metrics = (
+        ("Training accuracy", "train_accuracy"),
+        ("Validation accuracy", "validation_accuracy"),
+        ("Testing accuracy", "test_accuracy"),
+    )
+    reports: list[dict[str, object]] = []
+    for report_path in sorted(output_dir.glob("trial_*/accuracy_report.json")):
+        with report_path.open(encoding="utf-8") as file:
+            reports.append(json.load(file))
+
+    summary_rows: list[tuple[str, int, float, float | None]] = []
+    for label, key in metrics:
+        values = [float(report[key]) for report in reports if key in report]
+        if not values:
+            continue
+        standard_deviation = statistics.stdev(values) if len(values) > 1 else None
+        summary_rows.append(
+            (label, len(values), statistics.mean(values), standard_deviation)
+        )
+
+    with (output_dir / "accuracy_summary.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+        writer = csv.writer(file)
+        writer.writerow(
+            ["metric", "trial_count", "mean_accuracy", "sample_std_dev_accuracy"]
+        )
+        writer.writerows(
+            (
+                label,
+                count,
+                f"{mean:.8f}",
+                "" if standard_deviation is None else f"{standard_deviation:.8f}",
+            )
+            for label, count, mean, standard_deviation in summary_rows
+        )
+
+    markdown_lines = [
+        "| Metric | Mean | Standard deviation | Trials |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for label, count, mean, standard_deviation in summary_rows:
+        std_text = (
+            "n/a"
+            if standard_deviation is None
+            else f"{standard_deviation * 100:.2f} percentage points"
+        )
+        markdown_lines.append(
+            f"| {label} | {mean:.2%} | {std_text} | {count} |"
+        )
+    (output_dir / "accuracy_summary.md").write_text(
+        "\n".join(markdown_lines) + "\n", encoding="utf-8"
+    )
 
 
 def write_trial_graphs(output_dir: Path) -> None:
@@ -455,6 +561,12 @@ def train_and_evaluate(
 
     checkpoint = torch.load(best_checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model_state"])
+    train_accuracy = evaluate_split_accuracy(
+        model, train_samples, args.batch_size, seed + 3, device
+    )
+    validation_accuracy = evaluate_split_accuracy(
+        model, validation_samples, args.batch_size, seed + 1, device
+    )
     true_labels, predicted_labels = write_predictions(
         model, test_loader, device, output_dir / "test_predictions.csv"
     )
@@ -472,6 +584,8 @@ def train_and_evaluate(
         "seed": seed,
         "training_time_seconds": training_time_seconds,
         "training_loss_history": training_loss_history,
+        "train_accuracy": train_accuracy,
+        "validation_accuracy": validation_accuracy,
         "epochs_trained": epochs_trained,
         "stopped_early": epochs_trained < args.epochs,
         "early_stopping_metric": "validation_balanced_accuracy",
@@ -523,12 +637,19 @@ def train_and_evaluate(
 def run_trials(args: argparse.Namespace) -> list[dict[str, object]]:
     if args.trials < 1:
         raise ValueError("Number of trials must be at least 1.")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    populate_missing_trial_accuracies(
+        output_dir, Path(args.dataset_root), args.batch_size
+    )
+    write_accuracy_summary(output_dir)
     seeds = generate_trial_seeds(args.trials, args.seed)
     results = []
     for trial_number, seed in enumerate(seeds, start=1):
         print(f"\nStarting trial {trial_number:03d}/{args.trials} with seed {seed}")
         results.append(train_and_evaluate(args, trial_number, seed))
-        write_trial_graphs(Path(args.output_dir))
+        write_trial_graphs(output_dir)
+        write_accuracy_summary(output_dir)
     return results
 
 
